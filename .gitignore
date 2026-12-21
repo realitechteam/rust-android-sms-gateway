@@ -1,0 +1,9 @@
+/build/
+/rust/target/
+*.apk
+*.idsig
+*.keystore
+*.jks
+.idea/
+.vscode/
+.DS_Store
