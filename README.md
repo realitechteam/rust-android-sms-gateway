@@ -71,6 +71,60 @@ machine, inbox, webhooks and timeouts all live in Rust (`rust/src/lib.rs`).
 
 *Measured on an ASUS ROG Phone 5, Android 13.*
 
+## 📸 Real-world test
+
+Tested on a Samsung Galaxy Z Flip4 with a Vietnamese prepaid **eSIM** (Wintel, an
+MVNO on the VinaPhone LTE network), reached from a laptop over Tailscale.
+
+<table>
+<tr>
+<td align="center" width="50%"><img src="docs/images/app-screen.png" alt="Gateway app showing port, user and listening addresses" width="360"><br><sub>The app: credentials and every address the API listens on (redacted)</sub></td>
+<td align="center" width="50%"><img src="docs/images/notifications.png" alt="Gateway foreground notification next to a received SMS" width="360"><br><sub>Foreground service running, and a real SMS from a phone arriving on the eSIM</sub></td>
+</tr>
+</table>
+
+Real responses from that session. Only credentials and phone numbers are redacted.
+
+```console
+$ curl http://<tailscale-ip>:8080/health
+{"status":"pass","uptimeMs":15079,"version":"0.1.0"}
+
+$ curl -u sms:$PASSWORD http://<tailscale-ip>:8080/inbox     # multipart, Unicode carrier SMS
+[{"id":"1a2a149aa760001","phoneNumber":"Wintel","receivedAt":1798052642000,
+  "message":"Quý khách vừa nhận được ưu đãi: Trải nghiệm 4G không giới hạn, áp dụng đến hết chu kỳ đầu của gói cước. Ưu đãi sẽ tự động kích hoạt khi Quý khách dùng hết dung lượng tốc độ cao của gói chính. Trân trọng."}]
+
+$ curl -u sms:$PASSWORD -X POST http://<tailscale-ip>:8080/message \
+    -d '{"textMessage":{"text":"test"},"phoneNumbers":["+84000000000"]}'   # before the eSIM was added
+{"id":"1a2a13ccd630000","state":"Failed","recipients":[{"phoneNumber":"+84000000000","state":"Failed","error":"no SIM card"}],...}
+```
+
+```text
+I smsgw : HTTP API listening on 0.0.0.0:8080
+I smsgw : received SMS 1a2a149aa760001 from Wintel
+I smsgw : received SMS 1a2a14bec140004 from +84•••••••••
+```
+
+### Tested devices
+
+| Device | Android | SIM | API | Receive SMS | Send SMS |
+|---|---|---|---|---|---|
+| Samsung Galaxy Z Flip4 (SM-F721B) | 16 | eSIM, Wintel / VinaPhone LTE | ✅ | ✅ carrier and person-to-person, multipart, Vietnamese | ⏳ fails fast without a SIM ✅; carrier send pending account top-up |
+| ASUS ROG Phone 5 (ASUS_I005DA) | 13 | none | ✅ | n/a | fails fast without a SIM ✅ |
+
+### Lessons from the field
+
+- **eSIM activation fails with `SLPA_E_NETWORK_TEMPORARY_FAILURE`.** If the phone runs
+  Tailscale with *Use Tailscale DNS* on, the eSIM download server may not resolve
+  (`UnknownHostException` in logcat). Turn off *Use Tailscale DNS* while activating;
+  the tunnel itself can stay up. The activation code is not consumed by this failure.
+- **The carrier's SMS timestamps are unreliable.** The SMSC timestamp in incoming PDUs
+  was ~14 h off on this MVNO, so `receivedAt` uses the phone's clock.
+- **Check the main balance, not just the data bundle.** Data-centric prepaid plans
+  (like the one tested) usually bill outgoing SMS to the main balance, which may be 0
+  even though the plan is active.
+- **The phone must be unlocked once after a reboot** before Android will run a newly
+  installed app. After that, the gateway starts on boot by itself.
+
 ## 🚀 Quick start
 
 ### Prerequisites
