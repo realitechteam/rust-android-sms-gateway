@@ -116,12 +116,34 @@ I smsgw : status 1a2a1c0ec370001:0 -> Sent                        # 14:15:05.705
 I smsgw : status 1a2a1c0ec370001:0 -> Delivered                   # 14:15:08.199
 ```
 
+**Webhook on an incoming SMS.** A webhook pointing at a small HTTP receiver on the
+laptop, reached over Tailscale. The POST left the phone 70 ms after the SMS arrived.
+
+```console
+$ curl -u sms:$PASSWORD -X POST http://<tailscale-ip>:8080/webhooks \
+    -d '{"event":"sms:received","url":"http://<laptop-tailscale-ip>:18765/sms"}'
+{"event":"sms:received","id":"1a2a2feda750002","url":"http://<laptop-tailscale-ip>:18765/sms"}
+```
+
+```text
+I smsgw : received SMS 1a2a3050cb60003 from +84•••••••••                 # 20:09:06.870
+I smsgw : webhook http://<laptop-tailscale-ip>:18765/sms -> 200         # 20:09:06.940
+```
+
+What the laptop received (`User-Agent: rust-sms-gateway`, `Content-Type: application/json`):
+
+```json
+{"event":"sms:received","id":"1a2a3050cb60004",
+ "payload":{"message":"Test from iPhone 16 Pro Max","messageId":"1a2a3050cb60003",
+            "phoneNumber":"+84•••••••••","receivedAt":1798031346869}}
+```
+
 ### Tested devices
 
-| Device | Android | SIM | API | Receive SMS | Send SMS |
-|---|---|---|---|---|---|
-| Samsung Galaxy Z Flip4 (SM-F721B) | 16 | eSIM, Wintel / VinaPhone LTE | ✅ | ✅ carrier and person-to-person, multipart, Vietnamese | ✅ delivered to a phone on another network in 3.3 s (delivery report received) |
-| ASUS ROG Phone 5 (ASUS_I005DA) | 13 | none | ✅ | n/a | fails fast without a SIM ✅ |
+| Device | Android | SIM | API | Receive SMS | Send SMS | Webhooks |
+|---|---|---|---|---|---|---|
+| Samsung Galaxy Z Flip4 (SM-F721B) | 16 | eSIM, Wintel / VinaPhone LTE | ✅ | ✅ carrier and person-to-person, multipart, Vietnamese | ✅ delivered to a phone on another network in 3.3 s (delivery report received) | ✅ `sms:received` POST in 70 ms |
+| ASUS ROG Phone 5 (ASUS_I005DA) | 13 | none | ✅ | n/a | fails fast without a SIM ✅ | API only (no SMS to trigger one) |
 
 ### Lessons from the field
 
