@@ -17,7 +17,8 @@ public class SmsReceiver extends BroadcastReceiver {
         SmsMessage[] msgs = Telephony.Sms.Intents.getMessagesFromIntent(intent);
         if (msgs == null || msgs.length == 0) return;
         Map<String, StringBuilder> bodies = new LinkedHashMap<>();
-        long ts = msgs[0].getTimestampMillis();
+        // Device clock: the SMSC timestamp in the PDU is often wrong (observed ~14h off on a VN MVNO).
+        long ts = System.currentTimeMillis();
         for (SmsMessage m : msgs) {
             String from = m.getDisplayOriginatingAddress();
             bodies.computeIfAbsent(from, k -> new StringBuilder()).append(m.getMessageBody());
