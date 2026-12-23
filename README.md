@@ -84,6 +84,7 @@ MVNO on the VinaPhone LTE network), reached from a laptop over Tailscale.
 </table>
 
 Real responses from that session. Only credentials and phone numbers are redacted.
+The outgoing test went from API call to carrier delivery report in **3.3 seconds**.
 
 ```console
 $ curl http://<tailscale-ip>:8080/health
@@ -96,19 +97,30 @@ $ curl -u sms:$PASSWORD http://<tailscale-ip>:8080/inbox     # multipart, Unicod
 $ curl -u sms:$PASSWORD -X POST http://<tailscale-ip>:8080/message \
     -d '{"textMessage":{"text":"test"},"phoneNumbers":["+84000000000"]}'   # before the eSIM was added
 {"id":"1a2a13ccd630000","state":"Failed","recipients":[{"phoneNumber":"+84000000000","state":"Failed","error":"no SIM card"}],...}
+
+$ curl -u sms:$PASSWORD -X POST http://<tailscale-ip>:8080/message \
+    -d '{"textMessage":{"text":"Test tu Rust SMS Gateway"},"phoneNumbers":["+84•••••••••"]}'
+{"id":"1a2a1c0ec370001","state":"Pending","recipients":[{"phoneNumber":"+84•••••••••","state":"Pending"}],...}
+
+$ curl -u sms:$PASSWORD http://<tailscale-ip>:8080/message/1a2a1c0ec370001       # 5 s later
+{"id":"1a2a1c0ec370001","state":"Delivered","recipients":[{"phoneNumber":"+84•••••••••","state":"Delivered"}],...}
 ```
 
 ```text
 I smsgw : HTTP API listening on 0.0.0.0:8080
 I smsgw : received SMS 1a2a149aa760001 from Wintel
 I smsgw : received SMS 1a2a14bec140004 from +84•••••••••
+I smsgw : queued message 1a2a1c0ec370001                          # 14:15:04.888
+I smsgw : handed 1a2a1c0ec370001:0 to SmsManager (1 part(s))      # 14:15:04.978
+I smsgw : status 1a2a1c0ec370001:0 -> Sent                        # 14:15:05.705
+I smsgw : status 1a2a1c0ec370001:0 -> Delivered                   # 14:15:08.199
 ```
 
 ### Tested devices
 
 | Device | Android | SIM | API | Receive SMS | Send SMS |
 |---|---|---|---|---|---|
-| Samsung Galaxy Z Flip4 (SM-F721B) | 16 | eSIM, Wintel / VinaPhone LTE | ✅ | ✅ carrier and person-to-person, multipart, Vietnamese | ⏳ fails fast without a SIM ✅; carrier send pending account top-up |
+| Samsung Galaxy Z Flip4 (SM-F721B) | 16 | eSIM, Wintel / VinaPhone LTE | ✅ | ✅ carrier and person-to-person, multipart, Vietnamese | ✅ delivered to a phone on another network in 3.3 s (delivery report received) |
 | ASUS ROG Phone 5 (ASUS_I005DA) | 13 | none | ✅ | n/a | fails fast without a SIM ✅ |
 
 ### Lessons from the field
