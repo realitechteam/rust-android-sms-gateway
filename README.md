@@ -145,6 +145,29 @@ What the laptop received (`User-Agent: rust-sms-gateway`, `Content-Type: applica
             "phoneNumber":"+84•••••••••","receivedAt":1798031346869}}
 ```
 
+**Persistence across an app kill (v0.2.0).** The gateway sent an SMS to its own
+eSIM number: sent, delivered, received and forwarded to the webhook in 1.5 s. Then
+`adb shell am force-stop` killed the app, and after a relaunch everything was still
+there:
+
+```text
+I smsgw : queued message 1a2a5c0ece90000                       # 08:53:33.930
+I smsgw : status 1a2a5c0ece90000:0 -> Delivered                # 08:53:35.312
+I smsgw : received SMS 1a2a5c0f2bf0001 from +84•••••••••       # 08:53:35.423
+I smsgw : webhook http://<laptop-tailscale-ip>:18765/sms -> 200 # 08:53:35.449
+```
+
+```console
+$ adb shell am force-stop dev.rustsms.gateway && adb shell am start -n dev.rustsms.gateway/.MainActivity
+$ curl -u sms:$PASSWORD http://<tailscale-ip>:8080/message/1a2a5c0ece90000
+{"id":"1a2a5c0ece90000","state":"Delivered","recipients":[{"phoneNumber":"+84•••••••••","state":"Delivered"}],...}
+$ curl -i -u sms:$PASSWORD http://<tailscale-ip>:8080/inbox
+X-Total-Count: 1
+[{"id":"1a2a5c0f2bf0001","message":"Rust SMS Gateway v0.2.0 persistence test","phoneNumber":"+84•••••••••",...}]
+$ curl -u sms:$PASSWORD http://<tailscale-ip>:8080/webhooks       # registered before the kill
+[{"event":"sms:received","id":"1a2a5c0bbf00000","url":"http://<laptop-tailscale-ip>:18765/sms"}]
+```
+
 ### Tested devices
 
 | Device | Android | SIM | API | Receive SMS | Send SMS | Webhooks |
