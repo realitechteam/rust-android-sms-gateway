@@ -9,7 +9,7 @@ The core runs in Rust; a ~300-line Java layer covers what only the Android frame
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Rust](https://img.shields.io/badge/core-Rust-orange?logo=rust)
 ![Android](https://img.shields.io/badge/Android-8.0%2B-3DDC84?logo=android&logoColor=white)
-![APK size](https://img.shields.io/badge/APK-~940%20KB-informational)
+![APK size](https://img.shields.io/badge/APK-~950%20KB-informational)
 
 </div>
 
@@ -31,6 +31,12 @@ curl -u sms:$PASSWORD -X POST http://192.168.1.50:8080/message \
 - **REST API**: send SMS to one or many recipients, track each one through
   `Pending → Processed → Sent → Delivered` (or `Failed`, with a reason).
 - **Inbound SMS**: received messages go to an inbox endpoint and to your webhooks.
+- **Bank-app notifications**: optionally forwards notifications from an allowlist of
+  apps (by default, common Vietnamese banking apps) as `notification:received`, so a
+  shop's own phone can confirm incoming transfers. Other apps' notifications are
+  dropped before they leave Java and are never stored or logged.
+- **Signed, retried webhooks**: every POST carries an HMAC-SHA256 signature, and
+  deliveries are queued in SQLite and retried with backoff until your server answers.
 - **Persistent**: messages, the inbox and webhooks are stored in SQLite (WAL) on
   the phone, so app restarts, crashes and reboots lose nothing. Old entries are
   pruned after 30 days.
@@ -40,7 +46,7 @@ curl -u sms:$PASSWORD -X POST http://192.168.1.50:8080/message \
 - **Fails fast and loud**: no SIM, no service or a stuck radio show up as `Failed`
   with a reason. Nothing stays `Pending` silently: a watchdog fails anything without
   a carrier report after 5 minutes.
-- **Small footprint**: ~940 KB APK including a full SQLite, no Gradle and no
+- **Small footprint**: ~950 KB APK including a full SQLite, no Gradle and no
   AndroidX. The whole build is one shell script.
 - **Capcom6-style API**: request and response shapes follow the original project,
   so many existing clients need only small changes.
@@ -71,7 +77,7 @@ machine, inbox, webhooks and timeouts all live in Rust (`rust/src/lib.rs`).
 | Component | Size |
 |---|---|
 | `libsmsgw.so` (arm64, release, LTO, stripped, SQLite bundled) | ~1.6 MB |
-| APK (Rust lib + dex + manifest) | ~940 KB |
+| APK (Rust lib + dex + manifest) | ~950 KB |
 | Memory on device (PSS, mostly the Android runtime baseline) | ~21 MB |
 
 *v0.2.0, measured on a Samsung Galaxy Z Flip4 with Android 16. SQLite accounts for
@@ -245,9 +251,13 @@ HTTP Basic auth. `/messages` works as an alias of `/message`.
 | `DELETE` | `/message/{id}` | Delete a message from history |
 | `GET` | `/inbox` | Received SMS, newest first (filters below) |
 | `DELETE` | `/inbox/{id}` | Delete a received SMS |
-| `GET` | `/webhooks` | List webhooks |
+| `GET` | `/webhooks` | List webhooks (with their signing secrets) |
 | `POST` | `/webhooks` | Register a webhook |
-| `DELETE` | `/webhooks/{id}` | Remove a webhook |
+| `DELETE` | `/webhooks/{id}` | Remove a webhook and its pending deliveries |
+| `GET` | `/notifications` | Captured app notifications, newest first (`package`, `from`, `to`, paging) |
+| `DELETE` | `/notifications/{id}` | Delete a captured notification |
+| `GET` | `/settings` | Current settings (the notification allowlist) |
+| `PUT` | `/settings` | Change settings, e.g. `{"notificationApps":["com.mbmobile"]}` |
 
 ### Send a message
 
@@ -311,7 +321,8 @@ curl -u sms:$PASSWORD -X POST http://<phone-ip>:8080/webhooks \
   -d '{"url":"http://192.168.1.10:9000/sms","event":"sms:received"}'
 ```
 
-For every received SMS, the gateway sends a POST like this:
+Events: `sms:received` (default) and `notification:received`. The response includes
+the webhook's `secret`. For every received SMS, the gateway sends a POST like this:
 
 ```json
 {
@@ -325,6 +336,57 @@ For every received SMS, the gateway sends a POST like this:
   }
 }
 ```
+
+**Signatures.** Each POST has `X-Timestamp` (Unix seconds) and
+`X-Signature` = hex(HMAC-SHA256(secret, body + timestamp)), the same scheme as
+capcom6. Verify it before trusting the payload:
+
+```python
+import hmac, hashlib
+good = hmac.new(secret.encode(), body + ts.encode(), hashlib.sha256).hexdigest()
+assert hmac.compare_digest(good, request.headers["X-Signature"])
+```
+
+Reject timestamps that are too old to stop replays, and use the event `id` to drop
+duplicates: a delivery can arrive twice if your server answered after the timeout.
+
+**Retries.** Deliveries live in SQLite. Anything other than a `2xx` answer is
+retried after 10 s, then 20 s, 40 s and so on, 13 attempts in all (the last about
+11 hours after the event), even across app restarts.
+
+### Bank-app notifications
+
+Lets a shop's phone report incoming transfers without sharing any bank password: the
+banking app shows its usual "money received" notification, and the gateway forwards
+it to your server.
+
+1. Grant **Notification access** to Rust SMS Gateway: tap the line on the app screen,
+   or `adb shell cmd notification allow_listener dev.rustsms.gateway/.BankNotificationListener`.
+   On Android 13+, a sideloaded app may need *App info → ⋮ → Allow restricted
+   settings* first.
+2. Check the allowlist with `GET /settings`. The defaults are best-known package names
+   of common Vietnamese banking apps; confirm yours with
+   `adb shell pm list packages | grep -i <bank>` and change the list with `PUT /settings`.
+3. Register a `notification:received` webhook:
+
+```json
+{
+  "id": "1a2a655b2f00002",
+  "event": "notification:received",
+  "payload": {
+    "notificationId": "1a2a655b2ee0001",
+    "package": "com.mbmobile",
+    "title": "<notification title>",
+    "text": "<notification text, e.g. amount and transfer description>",
+    "postedAt": 1798086963703,
+    "receivedAt": 1798086963950
+  }
+}
+```
+
+The gateway does not parse amounts or order codes yet: each bank formats its
+notifications differently, and some only say "new transaction". Match on your
+server, and never mark an order paid on a partial match.
 
 ### Errors
 
@@ -370,7 +432,9 @@ This is an early project. Known gaps:
 
 - Retention is fixed at 30 days (no settings endpoint yet).
 - A sent/delivered report that arrives while the app is not running is dropped.
-- Webhooks support `http://` only (no TLS) and are not retried.
+- Webhooks support `http://` only (no TLS). Use a private network (Tailscale) or
+  verify the signature.
+- Notification text is forwarded as-is; no per-bank parsing yet.
 - Only `arm64-v8a` is built.
 - Uses the default SIM on dual-SIM phones.
 - Carriers may rate-limit or block SIMs that send bulk traffic. Check your plan's
@@ -379,7 +443,10 @@ This is an early project. Known gaps:
 ## 🗺️ Roadmap
 
 - [x] Persistent storage (SQLite) for messages, inbox and webhooks
-- [ ] Webhook retries, HTTPS and signed payloads
+- [x] Webhook retries and signed payloads
+- [x] Bank-app notification capture (`notification:received`)
+- [ ] Per-bank parsers and a `payment:received` event
+- [ ] HTTPS webhooks
 - [ ] SIM slot selection for dual-SIM phones
 - [ ] `sms:sent` / `sms:delivered` / `sms:failed` webhook events
 - [ ] Prebuilt, release-signed APKs on GitHub Releases
@@ -398,6 +465,7 @@ This is an early project. Known gaps:
 │       ├── GatewayService.java     # foreground service, SmsManager bridge
 │       ├── SmsStatusReceiver.java  # sent / delivered reports
 │       ├── SmsReceiver.java        # incoming SMS
+│       ├── BankNotificationListener.java  # allowlisted app notifications
 │       ├── BootReceiver.java       # start on (locked) boot
 │       └── MainActivity.java       # permissions + connection info
 ├── build.sh              # Gradle-free APK build
