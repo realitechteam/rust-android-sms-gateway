@@ -40,7 +40,18 @@ for f in "$NDK" "$BT" "$PLATFORM_JAR" "$JAVA_HOME/bin/javac$EXE"; do
   [[ -e "$f" ]] || { echo "error: not found: $f (see env overrides at the top of build.sh)" >&2; exit 1; }
 done
 
-export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$NDK/toolchains/llvm/prebuilt/$NDK_HOST/bin/aarch64-linux-android33-clang$CMD"
+# App version comes from rust/Cargo.toml (0.2.0 -> versionCode 200).
+VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' rust/Cargo.toml | head -1)"
+IFS=. read -r V_MAJ V_MIN V_PAT <<<"$VERSION"
+VERSION_CODE=$((V_MAJ * 10000 + V_MIN * 100 + V_PAT))
+
+NDK_BIN="$NDK/toolchains/llvm/prebuilt/$NDK_HOST/bin"
+export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$NDK_BIN/aarch64-linux-android33-clang$CMD"
+# C compiler for bundled SQLite (rusqlite). Plain clang + --target avoids the
+# .cmd wrapper, which the cc crate cannot always run on Windows.
+export CC_aarch64_linux_android="$NDK_BIN/clang$EXE"
+export AR_aarch64_linux_android="$NDK_BIN/llvm-ar$EXE"
+export CFLAGS_aarch64_linux_android="--target=aarch64-linux-android33"
 
 if [[ ! -f "$KEYSTORE" ]]; then
   mkdir -p "$(dirname "$KEYSTORE")"
@@ -66,7 +77,7 @@ echo "==> manifest + package"
 "$BT/aapt2$EXE" link -o "$OUT/base.apk" -I "$PLATFORM_JAR" \
   --manifest android/AndroidManifest.xml \
   --min-sdk-version 26 --target-sdk-version 33 \
-  --version-code 1 --version-name 0.1.0
+  --version-code "$VERSION_CODE" --version-name "$VERSION"
 
 "$PY" - "$OUT" <<'EOF'
 import sys, zipfile, os

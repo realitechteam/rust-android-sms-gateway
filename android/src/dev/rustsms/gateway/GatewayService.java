@@ -39,7 +39,7 @@ public class GatewayService extends Service {
     private PowerManager.WakeLock wakeLock;
 
     // ---- implemented in Rust (rust/src/lib.rs)
-    private native String nativeStart(int port, String user, String pass);
+    private native String nativeStart(int port, String user, String pass, String dbPath);
     static native void nativeStop();
     static native void nativeOnSmsStatus(String key, String state, String error);
     static native void nativeOnSmsReceived(String from, String body, long timestampMs);
@@ -75,7 +75,10 @@ public class GatewayService extends Service {
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         String[] cred = credentials(this);
-        String err = nativeStart(PORT, cred[0], cred[1]);
+        // Device-protected storage, like the credentials: the gateway starts on
+        // LOCKED_BOOT_COMPLETED, before credential-encrypted storage exists.
+        String db = createDeviceProtectedStorageContext().getDatabasePath("smsgw.db").getAbsolutePath();
+        String err = nativeStart(PORT, cred[0], cred[1], db);
         String text = err == null ? "API on port " + PORT + " (user: " + cred[0] + ")" : "Error: " + err;
         Log.i(TAG, text);
         getSystemService(NotificationManager.class).notify(1, buildNotification(text));

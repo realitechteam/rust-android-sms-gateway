@@ -9,7 +9,7 @@ The core runs in Rust; a ~300-line Java layer covers what only the Android frame
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Rust](https://img.shields.io/badge/core-Rust-orange?logo=rust)
 ![Android](https://img.shields.io/badge/Android-8.0%2B-3DDC84?logo=android&logoColor=white)
-![APK size](https://img.shields.io/badge/APK-~300%20KB-informational)
+![APK size](https://img.shields.io/badge/APK-~940%20KB-informational)
 
 </div>
 
@@ -31,14 +31,17 @@ curl -u sms:$PASSWORD -X POST http://192.168.1.50:8080/message \
 - **REST API**: send SMS to one or many recipients, track each one through
   `Pending → Processed → Sent → Delivered` (or `Failed`, with a reason).
 - **Inbound SMS**: received messages go to an inbox endpoint and to your webhooks.
+- **Persistent**: messages, the inbox and webhooks are stored in SQLite (WAL) on
+  the phone, so app restarts, crashes and reboots lose nothing. Old entries are
+  pruned after 30 days.
 - **Long messages**: messages are split into parts and re-joined automatically.
 - **Survives reboots**: direct-boot aware, so the gateway starts again after a power
   cut, before anyone unlocks the phone.
 - **Fails fast and loud**: no SIM, no service or a stuck radio show up as `Failed`
   with a reason. Nothing stays `Pending` silently: a watchdog fails anything without
   a carrier report after 5 minutes.
-- **Tiny footprint**: ~300 KB APK, no Gradle and no AndroidX. The whole build is one
-  shell script.
+- **Small footprint**: ~940 KB APK including a full SQLite, no Gradle and no
+  AndroidX. The whole build is one shell script.
 - **Capcom6-style API**: request and response shapes follow the original project,
   so many existing clients need only small changes.
 
@@ -49,6 +52,8 @@ flowchart LR
     C[Your app / curl] -- HTTP + Basic auth --> R
     subgraph Phone["Android phone"]
         R["Rust core (libsmsgw.so)<br/>HTTP server · queue · state<br/>inbox · webhooks · watchdog"]
+        D[("SQLite<br/>smsgw.db")]
+        R <--> D
         J["Java layer<br/>foreground service<br/>SmsManager · receivers"]
         R -- JNI: sendSms --> J
         J -- JNI: status / incoming SMS --> R
@@ -65,11 +70,13 @@ machine, inbox, webhooks and timeouts all live in Rust (`rust/src/lib.rs`).
 
 | Component | Size |
 |---|---|
-| `libsmsgw.so` (arm64, release, LTO, stripped) | ~530 KB |
-| APK (Rust lib + dex + manifest) | ~300 KB |
-| Memory on device (PSS, mostly the Android runtime baseline) | ~38 MB |
+| `libsmsgw.so` (arm64, release, LTO, stripped, SQLite bundled) | ~1.6 MB |
+| APK (Rust lib + dex + manifest) | ~940 KB |
+| Memory on device (PSS, mostly the Android runtime baseline) | ~21 MB |
 
-*Measured on an ASUS ROG Phone 5, Android 13.*
+*v0.2.0, measured on a Samsung Galaxy Z Flip4 with Android 16. SQLite accounts for
+about 1.1 MB of the library: v0.1.0, which kept everything in RAM, was ~530 KB
+(.so) and ~300 KB (APK).*
 
 ## 📸 Real-world test
 
@@ -204,15 +211,17 @@ randomly generated password and the phone's LAN addresses.
 ## 📖 API
 
 Base URL: `http://<phone-ip>:8080`. Every endpoint except `/health` requires
-HTTP Basic auth.
+HTTP Basic auth. `/messages` works as an alias of `/message`.
 
 | Method | Path | Description |
 |---|---|---|
 | `GET` | `/health` | Liveness check (no auth) |
 | `POST` | `/message` | Queue an SMS to 1–50 recipients |
-| `GET` | `/message` | The 50 most recent messages |
+| `GET` | `/message` | Sent messages, newest first (filters below) |
 | `GET` | `/message/{id}` | One message with per-recipient state |
-| `GET` | `/inbox` | Received SMS, newest first |
+| `DELETE` | `/message/{id}` | Delete a message from history |
+| `GET` | `/inbox` | Received SMS, newest first (filters below) |
+| `DELETE` | `/inbox/{id}` | Delete a received SMS |
 | `GET` | `/webhooks` | List webhooks |
 | `POST` | `/webhooks` | Register a webhook |
 | `DELETE` | `/webhooks/{id}` | Remove a webhook |
@@ -236,6 +245,26 @@ The older capcom6 shape `{"message": "...", "phoneNumbers": [...]}` is also acce
   "recipients": [{ "phoneNumber": "+15551234567", "state": "Pending" }],
   "createdAt": 1797861370547
 }
+```
+
+### Listing, filtering and paging
+
+`GET /message` and `GET /inbox` return a JSON array, newest first, and put the total
+number of matches in the `X-Total-Count` header.
+
+| Param | Applies to | Meaning |
+|---|---|---|
+| `limit` | both | Page size, 1–500 (default 50) |
+| `offset` | both | Entries to skip (default 0) |
+| `from`, `to` | both | Time range in Unix milliseconds, inclusive (`createdAt` / `receivedAt`) |
+| `state` | `/message` | `Pending`, `Processed`, `Sent`, `Delivered` or `Failed` |
+| `phoneNumber` | `/inbox` | Exact sender, e.g. `+15557654321` (`+` may be sent unencoded) |
+
+```bash
+# failed messages from the last 24 h
+curl -u sms:$PASSWORD "http://<phone-ip>:8080/message?state=Failed&from=$(( ($(date +%s) - 86400) * 1000 ))"
+# second page of SMS from one sender
+curl -u sms:$PASSWORD "http://<phone-ip>:8080/inbox?phoneNumber=+15557654321&limit=20&offset=20"
 ```
 
 ### Message states
@@ -276,8 +305,27 @@ For every received SMS, the gateway sends a POST like this:
 
 ### Errors
 
-Errors are JSON `{"message": "..."}` with `400` (validation), `401` (auth) or
-`404` (not found).
+Errors are JSON `{"message": "..."}` with `400` (validation), `401` (auth),
+`404` (not found) or `500` (database error, details in logcat).
+
+### Storage and restarts
+
+Everything is stored in `smsgw.db` (SQLite, WAL mode) in the app's
+**device-protected** storage. The gateway starts before the first unlock after a
+reboot, and only device-protected storage is readable then, so the database has to
+live there.
+
+- **Nothing an API call acknowledged is lost.** A message is written to the database
+  before it is handed to Android.
+- **No double sends.** If the app stops before Android takes a message, that
+  recipient becomes `Failed` with `interrupted: gateway restarted before sending`
+  on the next start. It is not resent, because a resend could deliver a billed SMS
+  twice. Resend it yourself if you need to.
+- **Retention.** Messages and inbox entries older than 30 days are deleted. The
+  check runs every hour.
+- **Corruption.** If the database can't be opened, it is renamed to
+  `smsgw.corrupt-<timestamp>` and a new one is created, so the gateway keeps
+  running.
 
 ## 🔒 Security
 
@@ -286,6 +334,10 @@ Errors are JSON `{"message": "..."}` with `400` (validation), `401` (auth) or
   [Cloudflare Tunnel](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/).
 - The password is generated with `SecureRandom` on first launch, stored in
   device-protected app storage, and compared in constant time.
+- Message history and the inbox are stored in **device-protected** storage (see
+  [Storage and restarts](#storage-and-restarts)). That storage is encrypted with a
+  device key, not your screen-lock PIN, so it is protected less than ordinary app
+  data. Use the retention period and `DELETE` endpoints if that matters to you.
 - Anyone with the credentials can send SMS **billed to your SIM**. Treat them like an
   API key.
 
@@ -293,7 +345,8 @@ Errors are JSON `{"message": "..."}` with `400` (validation), `401` (auth) or
 
 This is an early project. Known gaps:
 
-- Messages, inbox and webhooks live **in memory**: restarting the app clears them.
+- Retention is fixed at 30 days (no settings endpoint yet).
+- A sent/delivered report that arrives while the app is not running is dropped.
 - Webhooks support `http://` only (no TLS) and are not retried.
 - Only `arm64-v8a` is built.
 - Uses the default SIM on dual-SIM phones.
@@ -302,7 +355,7 @@ This is an early project. Known gaps:
 
 ## 🗺️ Roadmap
 
-- [ ] Persistent storage (SQLite) for messages and inbox
+- [x] Persistent storage (SQLite) for messages, inbox and webhooks
 - [ ] Webhook retries, HTTPS and signed payloads
 - [ ] SIM slot selection for dual-SIM phones
 - [ ] `sms:sent` / `sms:delivered` / `sms:failed` webhook events
@@ -313,7 +366,9 @@ This is an early project. Known gaps:
 ```
 .
 ├── rust/                 # Rust core (cdylib loaded via JNI)
-│   └── src/lib.rs        # HTTP API, queue, state machine, inbox, webhooks, watchdog
+│   └── src/
+│       ├── lib.rs        # HTTP API, queue, state machine, webhooks, watchdog, JNI
+│       └── store.rs      # SQLite persistence: schema, migrations, queries, retention
 ├── android/
 │   ├── AndroidManifest.xml
 │   └── src/dev/rustsms/gateway/

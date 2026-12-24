@@ -34,11 +34,19 @@ jobs:
         working-directory: rust
         run: cargo test
 
-      - name: Clippy
+      - name: Clippy (host, incl. tests)
+        working-directory: rust
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Clippy (Android)
         working-directory: rust
         run: cargo clippy --target aarch64-linux-android -- -D warnings
         env:
           CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER: ${{ env.ANDROID_NDK_LATEST_HOME }}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android33-clang
+          # bundled SQLite is C, compiled by the cc crate
+          CC_aarch64_linux_android: ${{ env.ANDROID_NDK_LATEST_HOME }}/toolchains/llvm/prebuilt/linux-x86_64/bin/clang
+          AR_aarch64_linux_android: ${{ env.ANDROID_NDK_LATEST_HOME }}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar
+          CFLAGS_aarch64_linux_android: --target=aarch64-linux-android33
 
       - name: Build APK
         run: ./build.sh
