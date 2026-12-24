@@ -1,4 +1,5 @@
-//! SQLite persistence for messages, the inbox and webhooks.
+//! SQLite persistence for messages, the inbox, webhooks, captured app
+//! notifications, the webhook delivery outbox and settings.
 //!
 //! One connection behind a mutex. SQLite is the source of truth: nothing is
 //! cached in RAM, so a restart of the app or the phone loses nothing.
@@ -9,10 +10,10 @@ use std::sync::Mutex;
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
 
-use crate::{Incoming, Message, Recipient, State, Webhook};
+use crate::{Incoming, Message, Notif, Recipient, State, Webhook};
 
 /// Bump when the schema changes, and add a step to `migrate`.
-const SCHEMA_VERSION: i32 = 1;
+const SCHEMA_VERSION: i32 = 2;
 
 pub type Result<T> = rusqlite::Result<T>;
 
@@ -38,6 +39,26 @@ pub struct InboxQuery {
     pub to: Option<u64>,
     pub limit: u32,
     pub offset: u32,
+}
+
+/// Filters for GET /notifications. All fields optional.
+#[derive(Default, Debug)]
+pub struct NotifQuery {
+    pub package: Option<String>,
+    pub from: Option<u64>,
+    pub to: Option<u64>,
+    pub limit: u32,
+    pub offset: u32,
+}
+
+/// One pending webhook POST, joined with its webhook's URL and secret.
+#[derive(Debug, Clone)]
+pub struct Delivery {
+    pub id: String,
+    pub url: String,
+    pub secret: String,
+    pub body: String,
+    pub attempts: u32,
 }
 
 impl Store {
@@ -306,17 +327,17 @@ impl Store {
 
     pub fn list_webhooks(&self) -> Result<Vec<Webhook>> {
         let conn = self.conn();
-        let mut stmt = conn.prepare("SELECT id, url, event FROM webhooks ORDER BY created_at, id")?;
+        let mut stmt = conn.prepare("SELECT id, url, event, secret FROM webhooks ORDER BY created_at, id")?;
         let list = stmt
-            .query_map([], |r| Ok(Webhook { id: r.get(0)?, url: r.get(1)?, event: r.get(2)? }))?
+            .query_map([], |r| Ok(Webhook { id: r.get(0)?, url: r.get(1)?, event: r.get(2)?, secret: r.get(3)? }))?
             .collect::<Result<Vec<_>>>()?;
         Ok(list)
     }
 
     pub fn insert_webhook(&self, w: &Webhook, now: u64) -> Result<()> {
         self.conn().execute(
-            "INSERT INTO webhooks (id, url, event, created_at) VALUES (?1, ?2, ?3, ?4)",
-            params![w.id, w.url, w.event, now as i64],
+            "INSERT INTO webhooks (id, url, event, secret, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![w.id, w.url, w.event, w.secret, now as i64],
         )?;
         Ok(())
     }
@@ -325,15 +346,147 @@ impl Store {
         Ok(self.conn().execute("DELETE FROM webhooks WHERE id = ?1", [id])? > 0)
     }
 
+    // ---------------------------------------------------------- deliveries
+
+    /// Queues one POST of `body` to webhook `webhook_id`, due now.
+    pub fn insert_delivery(&self, id: &str, webhook_id: &str, body: &str, now: u64) -> Result<()> {
+        self.conn().execute(
+            "INSERT INTO deliveries (id, webhook_id, body, attempts, next_at, created_at)
+             VALUES (?1, ?2, ?3, 0, ?4, ?4)",
+            params![id, webhook_id, body, now as i64],
+        )?;
+        Ok(())
+    }
+
+    /// Due deliveries, oldest first. Each one returned is leased until
+    /// `lease_until`, so a slow POST is not picked up twice.
+    pub fn take_due_deliveries(&self, now: u64, lease_until: u64, limit: u32) -> Result<Vec<Delivery>> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let list = {
+            let mut stmt = tx.prepare(
+                "SELECT d.id, w.url, w.secret, d.body, d.attempts
+                 FROM deliveries d JOIN webhooks w ON w.id = d.webhook_id
+                 WHERE d.next_at <= ?1 ORDER BY d.next_at, d.id LIMIT ?2",
+            )?;
+            let rows = stmt
+                .query_map(params![now as i64, limit as i64], |r| {
+                    Ok(Delivery {
+                        id: r.get(0)?,
+                        url: r.get(1)?,
+                        secret: r.get(2)?,
+                        body: r.get(3)?,
+                        attempts: r.get::<_, i64>(4)? as u32,
+                    })
+                })?
+                .collect::<Result<Vec<_>>>()?;
+            rows
+        };
+        for d in &list {
+            tx.execute("UPDATE deliveries SET next_at = ?1 WHERE id = ?2", params![lease_until as i64, d.id])?;
+        }
+        tx.commit()?;
+        Ok(list)
+    }
+
+    pub fn delete_delivery(&self, id: &str) -> Result<()> {
+        self.conn().execute("DELETE FROM deliveries WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    pub fn reschedule_delivery(&self, id: &str, attempts: u32, next_at: u64, err: &str) -> Result<()> {
+        self.conn().execute(
+            "UPDATE deliveries SET attempts = ?1, next_at = ?2, last_error = ?3 WHERE id = ?4",
+            params![attempts as i64, next_at as i64, err, id],
+        )?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn count_deliveries(&self) -> Result<u64> {
+        let n: i64 = self.conn().query_row("SELECT COUNT(*) FROM deliveries", [], |r| r.get(0))?;
+        Ok(n as u64)
+    }
+
+    // ------------------------------------------------------- notifications
+
+    pub fn insert_notification(&self, n: &Notif) -> Result<()> {
+        self.conn().execute(
+            "INSERT INTO notifications (id, package, title, text, posted_at, received_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![n.id, n.package, n.title, n.text, n.posted_at as i64, n.received_at as i64],
+        )?;
+        Ok(())
+    }
+
+    /// Newest first. Returns the page and the total number of matches.
+    pub fn list_notifications(&self, q: &NotifQuery) -> Result<(Vec<Notif>, u64)> {
+        let conn = self.conn();
+        let mut wh = Vec::new();
+        let mut args: Vec<SqlValue> = Vec::new();
+        if let Some(p) = &q.package {
+            wh.push("package = ?".to_string());
+            args.push(SqlValue::Text(p.clone()));
+        }
+        push_range(&mut wh, &mut args, "posted_at", q.from, q.to);
+        let where_sql = where_clause(&wh);
+        let total: i64 = conn.query_row(
+            &format!("SELECT COUNT(*) FROM notifications{where_sql}"),
+            params_from_iter(args.iter()),
+            |r| r.get(0),
+        )?;
+        args.push(SqlValue::Integer(q.limit as i64));
+        args.push(SqlValue::Integer(q.offset as i64));
+        let mut stmt = conn.prepare(&format!(
+            "SELECT id, package, title, text, posted_at, received_at FROM notifications{where_sql}
+             ORDER BY posted_at DESC, id DESC LIMIT ? OFFSET ?"
+        ))?;
+        let list = stmt
+            .query_map(params_from_iter(args.iter()), |r| {
+                Ok(Notif {
+                    id: r.get(0)?,
+                    package: r.get(1)?,
+                    title: r.get(2)?,
+                    text: r.get(3)?,
+                    posted_at: r.get::<_, i64>(4)? as u64,
+                    received_at: r.get::<_, i64>(5)? as u64,
+                })
+            })?
+            .collect::<Result<Vec<_>>>()?;
+        Ok((list, total as u64))
+    }
+
+    pub fn delete_notification(&self, id: &str) -> Result<bool> {
+        Ok(self.conn().execute("DELETE FROM notifications WHERE id = ?1", [id])? > 0)
+    }
+
+    // ------------------------------------------------------------ settings
+
+    pub fn get_setting(&self, key: &str) -> Result<Option<String>> {
+        self.conn()
+            .query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| r.get(0))
+            .optional()
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+        self.conn().execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
     // ----------------------------------------------------------- retention
 
-    /// Deletes messages and inbox entries older than `cutoff` (ms).
-    /// Returns (messages, inbox entries) removed.
-    pub fn purge_before(&self, cutoff: u64) -> Result<(usize, usize)> {
+    /// Deletes messages, inbox entries and notifications older than
+    /// `cutoff` (ms). Returns (messages, inbox entries, notifications) removed.
+    pub fn purge_before(&self, cutoff: u64) -> Result<(usize, usize, usize)> {
         let conn = self.conn();
         let m = conn.execute("DELETE FROM messages WHERE created_at < ?1", [cutoff as i64])?;
         let i = conn.execute("DELETE FROM inbox WHERE received_at < ?1", [cutoff as i64])?;
-        Ok((m, i))
+        let n = conn.execute("DELETE FROM notifications WHERE posted_at < ?1", [cutoff as i64])?;
+        Ok((m, i, n))
     }
 }
 
@@ -382,8 +535,62 @@ fn migrate(conn: &Connection) -> Result<()> {
              COMMIT;",
         )?;
     }
+    if version < 2 {
+        // Rolls back on any error (dropped without commit).
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(
+            "ALTER TABLE webhooks ADD COLUMN secret TEXT NOT NULL DEFAULT '';
+             CREATE TABLE deliveries (
+                 id         TEXT PRIMARY KEY,
+                 webhook_id TEXT NOT NULL REFERENCES webhooks (id) ON DELETE CASCADE,
+                 body       TEXT NOT NULL,
+                 attempts   INTEGER NOT NULL,
+                 next_at    INTEGER NOT NULL,
+                 last_error TEXT,
+                 created_at INTEGER NOT NULL
+             );
+             CREATE INDEX deliveries_next_at ON deliveries (next_at);
+             CREATE TABLE notifications (
+                 id          TEXT PRIMARY KEY,
+                 package     TEXT NOT NULL,
+                 title       TEXT NOT NULL,
+                 text        TEXT NOT NULL,
+                 posted_at   INTEGER NOT NULL,
+                 received_at INTEGER NOT NULL
+             );
+             CREATE INDEX notifications_posted_at ON notifications (posted_at);
+             CREATE TABLE settings (
+                 key   TEXT PRIMARY KEY,
+                 value TEXT NOT NULL
+             );",
+        )?;
+        // Webhooks created before v2 get a signing secret too.
+        let ids: Vec<String> = {
+            let mut stmt = tx.prepare("SELECT id FROM webhooks WHERE secret = ''")?;
+            let rows = stmt.query_map([], |r| r.get(0))?.collect::<Result<Vec<_>>>()?;
+            rows
+        };
+        for id in ids {
+            tx.execute("UPDATE webhooks SET secret = ?1 WHERE id = ?2", params![crate::new_secret(), id])?;
+        }
+        tx.execute_batch("PRAGMA user_version = 2;")?;
+        tx.commit()?;
+    }
     Ok(())
 }
+
+/// The v1 schema exactly as v0.2.0 created it, for migration tests.
+#[cfg(test)]
+pub const V1_SCHEMA_FOR_TESTS: &str = "
+    CREATE TABLE messages (id TEXT PRIMARY KEY, text TEXT NOT NULL, state TEXT NOT NULL, created_at INTEGER NOT NULL);
+    CREATE INDEX messages_created_at ON messages (created_at);
+    CREATE TABLE recipients (message_id TEXT NOT NULL REFERENCES messages (id) ON DELETE CASCADE, idx INTEGER NOT NULL,
+        phone_number TEXT NOT NULL, state TEXT NOT NULL, error TEXT, updated_at INTEGER NOT NULL, PRIMARY KEY (message_id, idx));
+    CREATE INDEX recipients_state ON recipients (state);
+    CREATE TABLE inbox (id TEXT PRIMARY KEY, phone_number TEXT NOT NULL, message TEXT NOT NULL, received_at INTEGER NOT NULL);
+    CREATE INDEX inbox_received_at ON inbox (received_at);
+    CREATE TABLE webhooks (id TEXT PRIMARY KEY, url TEXT NOT NULL, event TEXT NOT NULL, created_at INTEGER NOT NULL);
+    PRAGMA user_version = 1;";
 
 fn message_from_row(r: &rusqlite::Row) -> Result<Message> {
     let state: String = r.get(2)?;

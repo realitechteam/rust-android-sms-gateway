@@ -43,6 +43,8 @@ public class GatewayService extends Service {
     static native void nativeStop();
     static native void nativeOnSmsStatus(String key, String state, String error);
     static native void nativeOnSmsReceived(String from, String body, long timestampMs);
+    static native String nativeNotificationApps();
+    static native boolean nativeOnNotification(String pkg, String title, String text, long postedAtMs);
 
     static String[] credentials(Context ctx) {
         // Device-protected storage: readable before the first unlock after a reboot.
@@ -79,6 +81,7 @@ public class GatewayService extends Service {
         // LOCKED_BOOT_COMPLETED, before credential-encrypted storage exists.
         String db = createDeviceProtectedStorageContext().getDatabasePath("smsgw.db").getAbsolutePath();
         String err = nativeStart(PORT, cred[0], cred[1], db);
+        if (err == null) BankNotificationListener.flushPending(this);
         String text = err == null ? "API on port " + PORT + " (user: " + cred[0] + ")" : "Error: " + err;
         Log.i(TAG, text);
         getSystemService(NotificationManager.class).notify(1, buildNotification(text));

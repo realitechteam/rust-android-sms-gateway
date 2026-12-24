@@ -2,9 +2,12 @@ package dev.rustsms.gateway;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.NotificationManager;
+import android.content.ComponentName;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.os.Bundle;
+import android.provider.Settings;
 import android.widget.TextView;
 
 import java.net.Inet4Address;
@@ -61,6 +64,13 @@ public class MainActivity extends Activity {
                 }
             }
         } catch (Exception ignored) { }
+        boolean listening = getSystemService(NotificationManager.class).isNotificationListenerAccessGranted(
+                new ComponentName(this, BankNotificationListener.class));
+        sb.append("\nNotification access: ").append(listening ? "on" : "off (tap here to turn it on)");
+        if (!listening) {
+            view.setOnClickListener(v -> startActivity(
+                    new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)));
+        }
         if (checkSelfPermission(Manifest.permission.SEND_SMS) != PackageManager.PERMISSION_GRANTED) {
             sb.append("\nSEND_SMS not granted: sending will fail.");
         }
